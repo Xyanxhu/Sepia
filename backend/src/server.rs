@@ -918,12 +918,9 @@ pub async fn relay(
         .map(|number| number as usize)
         .unwrap_or(snapshot.max_attempts);
     loop {
-        let attempts_before_round = attempts_used;
         let mut next_ready = None;
-        // Only failures that could plausibly recover (transport errors, retryable
-        // statuses, body-decode errors) justify another round. A round of purely
-        // terminal outcomes (e.g. every endpoint unsupported: 404/405/501) must
-        // end the request even in unlimited mode instead of looping forever.
+        // Transient failures retry after a delay. A terminal response by
+        // itself (e.g. 404/405/501) never justifies another round.
         let mut retryable_failure = false;
         'candidates: for (candidate_index, (provider_id, model)) in candidates.iter().enumerate() {
             let last_candidate = candidate_index + 1 == candidates.len();
@@ -1863,10 +1860,7 @@ pub async fn relay(
         if max_attempts != 0 {
             break;
         }
-        if attempts_used > attempts_before_round {
-            if !retryable_failure {
-                break;
-            }
+        if retryable_failure {
             // Every candidate failed this round; wait before the next round so
             // an all-down upstream is not hammered. Retry-After and key cooldowns
             // are still honored inside the round.
@@ -1876,9 +1870,8 @@ pub async fn relay(
         if quota_error.is_some() {
             break;
         }
-        // No attempt ran: every key is cooling down (429/transport errors). Wait
-        // for the earliest cooldown to expire and try again; without any cooldown
-        // the candidates are permanently unavailable (no key / all excluded).
+        // This round's terminal responses do not rule out an eligible key
+        // skipped for cooldown. With no such key, stop rather than spin.
         match next_ready {
             Some(until) => {
                 let wait = (until - chrono::Utc::now())

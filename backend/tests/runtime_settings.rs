@@ -501,6 +501,60 @@ async fn unlimited_skips_unrelated_cooldowns_for_both_routers() {
     }
 }
 
+// A 404 for one candidate must not hide a different, eligible key that is
+// still cooling down from a previous request. No retryable status in this
+// round: the fallback's cooldown is the only reason to keep waiting.
+async fn check_terminal_with_cooling_fallback(path: &str, budget: i64, expected: u16) {
+    let missing = status_upstream(404).await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let healthy = counted_upstream(200, hits.clone()).await;
+    let (store, key, _dir, _) = store_with_http_candidates(
+        "cooling-fallback.db",
+        &[("unsupported", missing), ("cooling", healthy)],
+    )
+    .await;
+    store
+        .set_setting("max_attempts", &json!(budget))
+        .await
+        .unwrap();
+    let fallback = store.routes().await.unwrap()[0].candidates[1].0;
+    let credential = store.provider_keys(fallback).await.unwrap()[0].id;
+    let state = AppState::for_testing(store).await;
+    let address = serve(app(state.clone())).await;
+    let until = chrono::Utc::now() + chrono::Duration::seconds(2);
+    state
+        .key_health
+        .lock()
+        .await
+        .cooldowns
+        .insert(credential, until);
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/{path}"))
+        .bearer_auth(&key)
+        .timeout(std::time::Duration::from_secs(10))
+        .json(&json!({"model":"chat","input":"hi","messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), expected, "{path}, budget={budget}");
+    assert_eq!(hits.load(Ordering::SeqCst), usize::from(budget == 0));
+    if budget == 0 {
+        assert!(chrono::Utc::now() >= until, "cooldown was bypassed");
+    }
+}
+
+#[tokio::test]
+async fn terminal_inference_round_waits_for_an_eligible_cooling_fallback() {
+    check_terminal_with_cooling_fallback("chat/completions", 3, 503).await;
+    check_terminal_with_cooling_fallback("chat/completions", 0, 200).await;
+}
+
+#[tokio::test]
+async fn terminal_auxiliary_round_waits_for_an_eligible_cooling_fallback() {
+    check_terminal_with_cooling_fallback("embeddings", 3, 503).await;
+    check_terminal_with_cooling_fallback("embeddings", 0, 200).await;
+}
+
 #[tokio::test]
 async fn stream_failover_uses_distinct_attempt_and_request_clocks() {
     let slow = serve(Router::new().fallback(post(|| async {

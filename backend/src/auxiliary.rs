@@ -1136,10 +1136,8 @@ async fn forward(
             .unwrap_or(snapshot.max_attempts)
     };
     loop {
-        let attempts_before_round = attempts_used;
         let mut next_ready = None;
-        // Mirror of inference: a round of purely terminal outcomes (every
-        // endpoint unsupported) must not loop forever in unlimited mode.
+        // As in inference, terminal responses alone must not start a new round.
         let mut retryable_failure = false;
         'candidates: for (provider_id, model, pinned_key) in &targets {
             let Some(provider) = providers
@@ -1741,10 +1739,7 @@ async fn forward(
         if max_attempts != 0 {
             break;
         }
-        if attempts_used > attempts_before_round {
-            if !retryable_failure {
-                break;
-            }
+        if retryable_failure {
             // Every candidate failed this round; wait before the next round so
             // an all-down upstream is not hammered.
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -1753,9 +1748,8 @@ async fn forward(
         if quota_error.is_some() {
             break;
         }
-        // No attempt ran: every key is cooling down. Wait for the earliest
-        // cooldown to expire; without any cooldown the candidates are
-        // permanently unavailable (no key / all excluded).
+        // This round's terminal responses do not rule out an eligible key
+        // skipped for cooldown. With no such key, stop rather than spin.
         match next_ready {
             Some(until) => {
                 let wait = (until - chrono::Utc::now())
