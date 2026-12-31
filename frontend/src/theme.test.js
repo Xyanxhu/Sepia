@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import postcss from 'postcss'
 
 import {
+  applyTheme,
   legacyThemePreference,
   resolveThemeMode,
   themeModeChoices,
@@ -25,9 +28,45 @@ test('falls back to Sage for an unknown accent preference', () => {
   assert.deepEqual(themeTokens('light', 'unknown'), themeTokens('light', 'Sage'))
 })
 
-test('the Octopus skin pins its Scandi mint palette regardless of accent', () => {
-  assert.deepEqual(themeTokens('dark', 'Sky', 'octopus'), { accent: '#6ba887', accentText: '#151107', connection: '#6ba887', focus: '#6ba887' })
-  assert.deepEqual(themeTokens('light', 'Sand', 'octopus'), { accent: '#599576', accentText: '#f9f8f5', connection: '#599576', focus: '#599576' })
+test('Octopus pins mint actions and blue highlights independently of the Sepia accent', () => {
+  const properties = new Map()
+  const root = {
+    dataset: {}, style: { setProperty: (name, value) => properties.set(name, value) },
+    classList: { toggle() {} }, ownerDocument: { querySelector: () => null },
+  }
+  for (const [mode, primary, accent, accentText] of [
+    ['dark', '#6ba887', '#608da4', '#151107'],
+    ['light', '#599576', '#6996ad', '#f9f8f5'],
+  ]) {
+    for (const choice of ['Sky', 'Sand']) {
+      assert.deepEqual(themeTokens(mode, choice, 'octopus'), { primary, accent, accentText, connection: accent, focus: accent })
+      applyTheme(root, { themeSkin: 'octopus', themeMode: 'system', accent: choice }, mode === 'light')
+      assert.equal(properties.get('--primary'), primary)
+      assert.equal(properties.get('--accent'), accent)
+      assert.equal(properties.get('--focus'), accent)
+      assert.equal(properties.get('--connection'), accent)
+    }
+  }
+  applyTheme(root, { themeSkin: 'sepia', themeMode: 'light', accent: 'Sky' })
+  assert.equal(properties.get('--primary'), '#2d6078')
+  assert.equal(properties.get('--accent'), '#2d6078')
+})
+
+test('Octopus buttons use the primary while navigation and the first chart series use the accent', () => {
+  const css = postcss.parse(readFileSync(new URL('./styles.css', import.meta.url), 'utf8'))
+  const rule = selector => Object.fromEntries(css.nodes.find(node => node.selector === selector).nodes.map(d => [d.prop, d.value]))
+  assert.equal(rule('.button.primary').background, 'var(--primary)')
+  assert.equal(rule('.button.primary')['border-color'], 'var(--primary)')
+  assert.equal(rule('.nav-octopus-item.active').color, 'var(--accent)')
+  for (const mode of ['dark', 'light']) {
+    const palette = rule(`:root[data-skin='octopus'][data-theme='${mode}']`)
+    const tokens = themeTokens(mode, 'Sage', 'octopus')
+    assert.equal(palette['--primary'], tokens.primary)
+    assert.equal(palette['--accent'], tokens.accent)
+    assert.equal(palette['--chart-accent'], 'var(--accent)')
+    assert.equal(palette['--chart-series-2'], 'var(--primary)')
+    assert.equal(palette['--ov-series-2'], 'var(--chart-series-2)')
+  }
 })
 
 test('the colour mode resolves on its own for either theme', () => {

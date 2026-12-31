@@ -14,6 +14,13 @@ const cases = [
   ['ProxyPoolSection', 'ProxyPoolSection', 'proxy-pools/14/subscriptions/16', 'proxySubscriptionDeleteWarning', 'feed.example'],
 ]
 
+test('the model group warning identifies the client key policies that block deletion', () => {
+  const [en, zh, ja] = translations.modelGroupDeleteWarning
+  assert.match(en, /cannot be deleted.*client key polic/i)
+  assert.match(zh, /客户端密钥策略.*无法删除/)
+  assert.match(ja, /クライアントキーポリシー.*削除できません/)
+})
+
 for (const [file, component, path, warning, name] of cases) {
   test(path + ' requires confirmation, locks the target and allows retry', async t => {
     const rows = {
@@ -28,7 +35,7 @@ for (const [file, component, path, warning, name] of cases) {
     const writes = []
     const notices = []
     const workspace = {
-      modelGroups: [{ id: 11, name: 'Small', members: [] }], providers: [], routes: [],
+      modelGroups: [{ id: 11, name: 'Small', members: [] }, { id: 18, name: 'West', members: [] }], providers: [], routes: [],
       run: async operation => { await operation(); reads++ },
       notify: message => notices.push(message),
     }
@@ -52,7 +59,7 @@ for (const [file, component, path, warning, name] of cases) {
     const oldForm = all('form', modal().children)[0]
     await act(() => modal().onClose()) // Headless UI Escape / outside click
     assert.equal(modal(), undefined)
-    if (path.startsWith('proxy-pools/')) {
+    if (path.startsWith('proxy-pools/') || path === 'model-groups/11') {
       await act(() => { buttons().at(-1).onClick() })
       const other = all('Modal').find(m => m.open && m.title.includes('West'))
       await act(() => { submit(oldForm) })

@@ -140,6 +140,11 @@ export function PasskeySection() {
   )
 }
 
+function totpError(cause: unknown, fallback: string) {
+  const message = cause instanceof Error ? cause.message : String(cause ?? '')
+  return message.trim() || fallback
+}
+
 export function TotpSection() {
   const { notify, settings, setSettings, run } = useWorkspace()
   const t = useTranslation()
@@ -149,13 +154,14 @@ export function TotpSection() {
   const [code, setCode] = useState('')
   const [busy, setBusy] = useState(false)
   const [copyRequirementBusy, setCopyRequirementBusy] = useState(false)
+  const [copyRequirementError, setCopyRequirementError] = useState('')
   const [error, setError] = useState('')
 
   const toggleCopyRequirement = async () => {
     if (copyRequirementBusy) return
     const next = !settings.requireTotpForKeyCopy
     setCopyRequirementBusy(true)
-    setError('')
+    setCopyRequirementError('')
     try {
       await run(() => api('/api/v1/settings', {
         method: 'POST',
@@ -164,7 +170,7 @@ export function TotpSection() {
       setSettings((current) => ({ ...current, requireTotpForKeyCopy: next }))
       notify(t('settingsSaved'))
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      setCopyRequirementError(totpError(cause, t('totpCopyRequirementFailed')))
     } finally {
       setCopyRequirementBusy(false)
     }
@@ -174,10 +180,12 @@ export function TotpSection() {
     let alive = true
     api<{ enabled: boolean }>('/api/v1/auth/totp')
       .then((result) => {
-        if (alive) setEnabled(result.enabled)
+        if (!alive) return
+        if (typeof result?.enabled !== 'boolean') return setError(t('totpStatusUnavailable'))
+        setEnabled(result.enabled)
       })
       .catch((cause) => {
-        if (alive) setError(cause instanceof Error ? cause.message : String(cause))
+        if (alive) setError(totpError(cause, t('totpStatusUnavailable')))
       })
     return () => {
       alive = false
@@ -193,10 +201,11 @@ export function TotpSection() {
         method: 'POST',
         body: JSON.stringify({ password: password }),
       })
+      if (typeof result?.secret !== 'string' || !result.secret.trim()) return setError(t('totpStartFailed'))
       setSecret(result.secret)
       setPassword('')
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      setError(totpError(cause, t('totpStartFailed')))
     } finally {
       setBusy(false)
     }
@@ -215,12 +224,13 @@ export function TotpSection() {
         method: 'POST',
         body: JSON.stringify({ code: code.trim() }),
       })
-      setEnabled(result.enabled === true)
+      if (result?.enabled !== true) return setError(t('totpNotConfirmed'))
+      setEnabled(true)
       setSecret('')
       setCode('')
       notify(t('totpEnabled'))
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      setError(totpError(cause, t('totpNotConfirmed')))
     } finally {
       setBusy(false)
     }
@@ -247,8 +257,8 @@ export function TotpSection() {
           disabled={copyRequirementBusy}
         />
       </div>
+      {copyRequirementError && <p className="key-policy-error" role="alert">{copyRequirementError}</p>}
       {enabled === null && !error && <p className="setting-note">{t('loading')}</p>}
-      {enabled === null && error && <p className="key-policy-error" role="alert">{error}</p>}
       {enabled === true && (
         <div className="api-key-row">
           <span className="key-icon">
@@ -289,7 +299,6 @@ export function TotpSection() {
               />
               <small>{t('totpConfirmHint')}</small>
             </label>
-            {error && <p className="key-policy-error" role="alert">{error}</p>}
             <div className="settings-bottom">
               <span>{t('totpManualCompat')}</span>
               <button type="button" onClick={confirm} className="button primary" disabled={busy}>
@@ -301,31 +310,29 @@ export function TotpSection() {
         </>
       )}
       {enabled === false && secret === '' && (
-        <>
-          <div className="passkey-add-row">
-            <input
-              className="field"
-              type="password"
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-              placeholder={t('totpPasswordPlaceholder')}
-              aria-label={t('totpPasswordLabel')}
-              autoComplete="current-password"
-              disabled={busy}
-            />
-            <button
-              type="button"
-              className="button secondary"
-              onClick={() => void start()}
-              disabled={busy || password.trim() === ''}
-            >
-              {busy ? <LoaderCircle className="gateway-setup-spinner" size={14} /> : <ShieldCheck size={14} />}
-              {busy ? t('totpStarting') : t('totpStart')}
-            </button>
-          </div>
-          {error && <p className="key-policy-error" role="alert">{error}</p>}
-        </>
+        <div className="passkey-add-row">
+          <input
+            className="field"
+            type="password"
+            value={password}
+            onChange={(event) => setPassword(event.target.value)}
+            placeholder={t('totpPasswordPlaceholder')}
+            aria-label={t('totpPasswordLabel')}
+            autoComplete="current-password"
+            disabled={busy}
+          />
+          <button
+            type="button"
+            className="button secondary"
+            onClick={() => void start()}
+            disabled={busy || password.trim() === ''}
+          >
+            {busy ? <LoaderCircle className="gateway-setup-spinner" size={14} /> : <ShieldCheck size={14} />}
+            {busy ? t('totpStarting') : t('totpStart')}
+          </button>
+        </div>
       )}
+      {error && <p className="key-policy-error" role="alert">{error}</p>}
     </section>
   )
 }

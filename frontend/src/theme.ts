@@ -43,8 +43,10 @@ const lightAccents: Record<string, [string, string]> = {
 
 export function themeTokens(mode: ThemeMode, accent: string, skin: ThemeSkin = 'sepia') {
   if (skin === 'octopus') {
-    const [accentColor, accentText] = mode === 'light' ? ['#599576', '#f9f8f5'] : ['#6ba887', '#151107']
-    return { accent: accentColor, accentText, connection: accentColor, focus: accentColor }
+    const [primary, accentColor, accentText] = mode === 'light'
+      ? ['#599576', '#6996ad', '#f9f8f5']
+      : ['#6ba887', '#608da4', '#151107']
+    return { primary, accent: accentColor, accentText, connection: accentColor, focus: accentColor }
   }
   const [accentColor, accentText] = (mode === 'light' ? lightAccents : darkAccents)[accent] || (mode === 'light' ? lightAccents : darkAccents).Sage
   return { accent: accentColor, accentText, connection: accentColor, focus: accentColor }
@@ -61,6 +63,7 @@ export function applyTheme(
   root.dataset.theme = mode
   root.dataset.skin = skin
   root.dataset.accent = settings.accent in darkAccents ? settings.accent : 'Sage'
+  root.style.setProperty('--primary', tokens.primary ?? tokens.accent)
   root.style.setProperty('--accent', tokens.accent)
   root.style.setProperty('--accent-text', tokens.accentText)
   root.style.setProperty('--focus', tokens.focus)
