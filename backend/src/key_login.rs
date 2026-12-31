@@ -220,9 +220,27 @@ async fn load_panel(
         .key_panel_usage(key.id)
         .await
         .map_err(Rejection::Unavailable)?;
+    // Key and model limits must describe the same UTC minute, even if the
+    // reads straddle its end. No scope or window comes from the request.
+    let now = chrono::Utc::now();
     let quota = state
         .store
-        .key_panel_quota(key.id)
+        .key_panel_quota_at(key.id, now)
+        .await
+        .map_err(Rejection::Unavailable)?;
+    let model_quotas = if policy.model_quotas.is_empty() {
+        Vec::new()
+    } else {
+        let listed = crate::server::public_model_ids(&key, &state.snapshots.get());
+        state
+            .store
+            .key_panel_model_quotas(&key, &policy, &listed, now)
+            .await
+            .map_err(Rejection::Unavailable)?
+    };
+    let (recent_requests, trends) = state
+        .store
+        .key_panel_history(key.id, now)
         .await
         .map_err(Rejection::Unavailable)?;
     Ok(json!({
@@ -238,6 +256,9 @@ async fn load_panel(
         },
         "usage": usage,
         "quota": quota,
+        "model_quotas": model_quotas,
+        "recent_requests": recent_requests,
+        "trends": trends,
     }))
 }
 

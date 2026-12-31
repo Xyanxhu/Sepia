@@ -434,7 +434,7 @@ pub(crate) fn model_allowed(
         })
     })
 }
-fn public_model_ids(
+pub(crate) fn public_model_ids(
     client: &crate::ClientKey,
     snapshot: &crate::snapshot::ConfigSnapshot,
 ) -> Vec<String> {

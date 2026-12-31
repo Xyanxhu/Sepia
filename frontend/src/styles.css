@@ -1981,8 +1981,19 @@ kbd { font-family: var(--font-mono); }
 .key-panel-stat p { margin: 8px 0 0; font-size: 26px; font-weight: 600; letter-spacing: -.02em; overflow-wrap: anywhere; }
 .key-panel-pair { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; margin-top: 16px; }
 .key-panel-card { padding: 24px; }
+.key-panel-body > .key-panel-card { margin-top: 16px; }
+.key-panel-scroll { overflow-x: auto; margin-top: 12px; }
+.key-panel-scroll table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+.key-panel-scroll :is(th, td) { padding: 10px 8px; text-align: right; white-space: nowrap; }
+.key-panel-scroll :is(th, td):first-child { text-align: left; padding-left: 0; }
+.key-panel-scroll th { font-weight: 500; color: var(--text-secondary); }
+.key-panel-scroll tbody tr { border-top: 1px solid var(--border); }
+.key-panel-scroll code { white-space: normal; overflow-wrap: anywhere; }
+.key-panel-trend-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
 .key-panel-card h2 { margin: 0; font-size: 15px; font-weight: 600; }
 .key-panel-split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border); }
+.key-panel-trends { grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); }
+.key-panel-trends .ov-chart-slot { height: 56px; }
 .key-panel-split h3 { margin: 0; font-size: 13px; font-weight: 500; color: var(--text-secondary); }
 .key-panel-split p { margin: 6px 0 0; font-size: 18px; font-weight: 600; overflow-wrap: anywhere; }
 .key-panel-models { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }

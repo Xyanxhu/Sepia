@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useState } from 'react'
 import { KeyRound, LoaderCircle, LogOut, Moon, RefreshCw, Sun } from 'lucide-react'
 import { ApiError } from '../api'
-import { formatRequestDateTime } from '../analytics'
-import { keyExpiry, limitProgress } from '../key-login'
+import { chartTimeLabel, formatRequestDateTime, overviewPeriodLabelKey } from '../analytics'
+import { keyExpiry, limitProgress, type KeyTrendPeriod } from '../key-login'
+import { analyticsTrendBuckets } from '../overview-heatmap'
+import { statusMeta } from '../status'
 import { resolveThemeMode, systemPrefersLight } from '../theme'
 import { formatCostMicros, formatCount } from '../usage'
 import { useLocale, useTranslation, useWorkspace } from '../workspace'
 import { LanguagePicker } from './GatewayGate'
+import { Sparkline } from './Sparkline'
 
 /** How often the panel reads the key's usage again while the tab is shown. */
 const REFRESH_MS = 60_000
@@ -23,6 +26,7 @@ export function KeyPanel() {
   const locale = useLocale()
   const [error, setError] = useState('')
   const [refreshing, setRefreshing] = useState(false)
+  const [period, setPeriod] = useState<KeyTrendPeriod>('24 hours')
   const isLight = resolveThemeMode(settings.themeMode, systemPrefersLight()) === 'light'
 
   const reload = useCallback(async () => {
@@ -48,8 +52,17 @@ export function KeyPanel() {
   }, [reload])
 
   if (!keySession) return null
-  const { key: info, usage, quota } = keySession
+  const { key: info, usage, quota, recent_requests: recent, model_quotas: limits, trends } = keySession
   const count = (value: number) => formatCount(value, locale)
+  const rate = (used: number, limit: number) => `${count(used)} / ${limit > 0 ? count(limit) : t('keyPanelUnlimited')}`
+  const trend = trends?.[period]
+  const buckets = trend?.series.length ? analyticsTrendBuckets(period, trend.series, new Date(), trend.window) : []
+  const successes = buckets.reduce((sum, row) => sum + row.successful, 0)
+  const metrics = [
+    { field: 'requests', label: t('requestCount'), format: count },
+    { field: 'tokens', label: t('keyPanelTokens'), format: count },
+    { field: 'cost_micros', label: t('cost'), format: formatCostMicros },
+  ] as const
   const expiry = keyExpiry(info.expires_at, Date.now())
   const everyModel = info.models.includes('*')
   const models = everyModel ? [] : info.models
@@ -152,11 +165,11 @@ export function KeyPanel() {
           <h2>{t('keyPanelLimits')}</h2>
           <p className="key-panel-limit">
             <span>{t('keyPanelRpm')}</span>
-            <span>{count(quota.rpm_used)} / {info.rpm > 0 ? count(info.rpm) : t('keyPanelUnlimited')}</span>
+            <span>{rate(quota.rpm_used, info.rpm)}</span>
           </p>
           <p className="key-panel-limit">
             <span>{t('keyPanelTpm')}</span>
-            <span>{count(quota.tpm_used)} / {info.tpm > 0 ? count(info.tpm) : t('keyPanelUnlimited')}</span>
+            <span>{rate(quota.tpm_used, info.tpm)}</span>
           </p>
           <p className="key-panel-limit">
             <span>{t('keyPanelLastActive')}</span>
@@ -175,6 +188,61 @@ export function KeyPanel() {
             </>}
         </div>
       </section>
+      {!!limits?.length && <section className="glass-panel key-panel-card">
+        <h2 id="key-model-limits">{t('keyPanelModelLimits')}</h2>
+        <div className="key-panel-scroll">
+          <table aria-labelledby="key-model-limits">
+            <thead><tr><th>{t('usageModel')}</th><th>{t('dashRpm')}</th><th>{t('dashTpm')}</th></tr></thead>
+            <tbody>{limits.map(limit => <tr key={limit.model}>
+              <th scope="row"><code>{limit.model}</code></th>
+              <td>{rate(limit.rpm_used, limit.rpm)}</td>
+              <td>{rate(limit.tpm_used, limit.tpm)}</td>
+            </tr>)}</tbody>
+          </table>
+        </div>
+      </section>}
+      {trend && <section className="glass-panel key-panel-card">
+        <div className="key-panel-trend-heading">
+          <h2>{t('usageOverTime')}</h2>
+          <div className="segmented" role="group" aria-label={t('usagePeriod')}>
+            {(['24 hours', '7 days'] as const).map(option => <button key={option} type="button"
+              className={option === period ? 'active' : ''} aria-pressed={option === period}
+              onClick={() => setPeriod(option)}>{t(overviewPeriodLabelKey(option))}</button>)}
+          </div>
+        </div>
+        {buckets.length ? <div className="key-panel-split key-panel-trends">
+          {metrics.map(({ field, label, format }) => <div key={field}>
+            <h3>{label}</h3>
+            <p>
+              {format(buckets.reduce((sum, row) => sum + row[field], 0))}
+              {field === 'requests' && <span className="key-panel-label">{` · ${t('successful')}: ${count(successes)}`}</span>}
+            </p>
+            <Sparkline
+              ariaLabel={`${label} · ${t(overviewPeriodLabelKey(period))}`}
+              samples={buckets.map(row => ({ t: Date.parse(row.time), value: row[field] }))}
+              format={format}
+              label={ms => period === '24 hours' ? when(new Date(ms).toISOString()) : `${chartTimeLabel(new Date(ms).toISOString(), period, locale)} UTC`}
+            />
+          </div>)}
+        </div> : <p className="key-panel-label">{t('usageEmpty')}</p>}
+      </section>}
+      {recent && <section className="glass-panel key-panel-card">
+        <h2 id="key-recent-requests">{t('keyPanelRecent')}</h2>
+        {recent.length ? <div className="key-panel-scroll">
+          <table aria-labelledby="key-recent-requests">
+            <thead><tr>
+              <th>{t('time')}</th><th>{t('status')}</th><th>{t('latency')}</th><th>{t('keyPanelTokens')}</th><th>{t('cost')}</th>
+            </tr></thead>
+            <tbody>{recent.map((row, index) => <tr key={`${row.created_at}-${index}`}>
+              <td>{when(row.created_at)}</td>
+              <td>{t(statusMeta(row.status).labelKey)}</td>
+              <td>{count(row.latency_ms)} ms</td>
+              <td>{count(row.tokens)}</td>
+              <td>{formatCostMicros(row.cost_micros)}</td>
+            </tr>)}</tbody>
+          </table>
+        </div> : <p className="key-panel-label">{t('dashReceiptItemsEmpty')}</p>}
+      </section>}
       <div className="key-panel-footer">
         <p className="key-panel-note">
           {usage.retention_days > 0

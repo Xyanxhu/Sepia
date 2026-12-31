@@ -1721,7 +1721,14 @@ impl Store {
     /// The quota counters of one client key under the names the key-login
     /// panel reads (`key_login.rs`).
     pub async fn key_panel_quota(&self, id: i64) -> Result<serde_json::Value, String> {
-        let now = Utc::now();
+        self.key_panel_quota_at(id, Utc::now()).await
+    }
+
+    pub(crate) async fn key_panel_quota_at(
+        &self,
+        id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Value, String> {
         let day = now.format("%Y%m%d").to_string();
         let minute_period = now.format("%Y%m%d%H%M").to_string();
         let (token_limit_used, amount_used_today_micros, rpm_used, tpm_used) =
@@ -1732,6 +1739,129 @@ impl Store {
             "rpm_used": rpm_used,
             "tpm_used": tpm_used,
         }))
+    }
+
+    /// A literal grant is already named in the panel. Only /v1/models may
+    /// add names: expanding a glob against quota buckets reveals hidden members.
+    pub(crate) async fn key_panel_model_quotas(
+        &self,
+        key: &crate::ClientKey,
+        policy: &crate::policy::ClientPolicy,
+        listed: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Value>, String> {
+        let mut limits: Vec<_> = policy
+            .model_quotas
+            .iter()
+            .filter(|(model, _)| {
+                listed.binary_search(model).is_ok()
+                    || (!model.contains('*') && key.models.contains(model))
+            })
+            .collect();
+        limits.sort_unstable_by_key(|(model, _)| *model);
+        let minute = now.format("%Y%m%d%H%M").to_string();
+        let mut result = Vec::with_capacity(limits.len());
+        // Batch point lookups on (client_key_id, model, period), including
+        // neither a scan of old minutes nor a query per configured model.
+        for batch in limits.chunks(200) {
+            let sql = format!(
+                "SELECT model, requests, tokens FROM quota_model_usage WHERE client_key_id = ? AND period = ? AND model IN ({})",
+                vec!["?"; batch.len()].join(", ")
+            );
+            let mut query = sqlx::query(&sql).bind(key.id).bind(&minute);
+            for &(model, _) in batch {
+                query = query.bind(model);
+            }
+            let counters: std::collections::HashMap<String, (i64, i64)> = query
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|row| (row.get("model"), (row.get("requests"), row.get("tokens"))))
+                .collect();
+            for &(model, limit) in batch {
+                let (rpm_used, tpm_used) = counters.get(model).copied().unwrap_or_default();
+                result.push(serde_json::json!({
+                    "model": model, "rpm": limit.rpm, "tpm": limit.tpm,
+                    "rpm_used": rpm_used, "tpm_used": tpm_used,
+                }));
+            }
+        }
+        Ok(result)
+    }
+
+    /// A bounded, identity-free projection of the key's settled requests.
+    /// No management log fields, request ids, attempts or bodies are read.
+    pub(crate) async fn key_panel_history(
+        &self,
+        key_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<(Vec<Value>, Value), String> {
+        let day = sliding(now, Duration::hours(24), 3600);
+        let week = sliding(now, Duration::days(7), 86400);
+        // Older realtime refusals still arrive via replica backfill. Include
+        // them before the limit and expose only their current status names.
+        let recent = sqlx::query(
+            "SELECT created_at, latency_ms, input_tokens, output_tokens, cost_micros, \
+             CASE status WHEN 'quota' THEN 'quota_denied' WHEN 'observability' THEN 'failed' \
+                         ELSE status END AS status \
+             FROM requests WHERE client_key_id = ? AND created_at >= ? AND created_at < ? \
+             AND status IN ('success', 'failed', 'no_route', 'denied', 'quota_denied', 'invalid', \
+                            'quota', 'observability') \
+             ORDER BY created_at DESC, id DESC LIMIT 10",
+        )
+        .bind(key_id)
+        .bind(week.from.as_deref())
+        .bind(week.to.as_deref())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|row| {
+            let input: i64 = row.get("input_tokens");
+            let output: i64 = row.get("output_tokens");
+            serde_json::json!({
+                "created_at": row.get::<String, _>("created_at"),
+                "status": row.get::<String, _>("status"),
+                "latency_ms": row.get::<i64, _>("latency_ms"),
+                "tokens": input.saturating_add(output),
+                "cost_micros": row.get::<i64, _>("cost_micros"),
+            })
+        })
+        .collect();
+        let mut trends = serde_json::Map::new();
+        for (period, window) in [("24 hours", day), ("7 days", week)] {
+            let mut rows = self
+                .rollup_window(
+                    &[rollup::KEY],
+                    window.from.as_deref(),
+                    window.to.as_deref(),
+                    rollup::Bucket::of(window.bucket_seconds),
+                    Some(rollup::GroupFilter {
+                        dimension: rollup::KEY,
+                        id: key_id,
+                    }),
+                )
+                .await?;
+            rows.sort_unstable_by(|a, b| a.time.cmp(&b.time));
+            let series: Vec<_> = rows
+                .into_iter()
+                .map(|row| {
+                    serde_json::json!({
+                        "time": row.time,
+                        "requests": row.requests,
+                        "successful": row.successful,
+                        "tokens": row.input_tokens.saturating_add(row.output_tokens),
+                        "cost_micros": row.cost_micros,
+                    })
+                })
+                .collect();
+            trends.insert(
+                period.into(),
+                serde_json::json!({ "window": window_json(&window), "series": series }),
+            );
+        }
+        Ok((recent, Value::Object(trends)))
     }
 
     /// One client key's all-time request measures for the key-login panel:

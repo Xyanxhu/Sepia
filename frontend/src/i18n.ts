@@ -1179,6 +1179,8 @@ export const translations = {
   keyPanelTpm: ['Tokens this minute', '本分钟 Token', '今分のトークン'],
   keyPanelFirstByte: ['Average first byte', '平均首字', '平均初回応答'],
   keyPanelModels: ['Models', '可用模型', '利用可能なモデル'],
+  keyPanelModelLimits: ['Per-model limits · used this minute / limit', '分模型限额 · 本分钟已用 / 上限', 'モデル別の上限 · 現在の 1 分間の使用量 / 上限'],
+  keyPanelRecent: ['Recent requests · latest 10 in the last 7 days', '近期请求 · 近 7 天内最新 10 条', '最近のリクエスト · 過去 7 日間の最新 10 件'],
   keyPanelAllModels: ['Every model', '全部模型', 'すべてのモデル'],
   keyPanelUnlimited: ['Unlimited', '不限额', '無制限'],
   keyPanelRefresh: ['Refresh', '刷新', '更新'],

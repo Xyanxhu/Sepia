@@ -1,4 +1,8 @@
 import { ApiError } from './api.ts'
+import type { WindowEcho } from './analytics.ts'
+import type { AnalyticsTrendBucket } from './overview-heatmap.ts'
+
+export type KeyTrendPeriod = '24 hours' | '7 days'
 
 /** The key-login panel of one client key (`GET /api/v1/auth/key`): that key's own limits, its all-time usage and the quota counters its limits are checked against. */
 export type KeyPanelData = {
@@ -24,6 +28,10 @@ export type KeyPanelData = {
     retention_days: number
   }
   quota: { token_limit_used: number; amount_used_today_micros: number; rpm_used: number; tpm_used: number }
+  // Gateways predating the read-only history projection only send the summary.
+  recent_requests?: { created_at: string; status: string; latency_ms: number; tokens: number; cost_micros: number }[]
+  trends?: Record<KeyTrendPeriod, { window: WindowEcho; series: AnalyticsTrendBucket[] }>
+  model_quotas?: { model: string; rpm: number; tpm: number; rpm_used: number; tpm_used: number }[]
 }
 
 export const KEY_PANEL_PATH = '/api/v1/auth/key'
