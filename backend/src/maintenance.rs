@@ -210,10 +210,13 @@ pub async fn gate(
         return next.run(request).await;
     }
     let Some(activity) = state.maintenance().try_activity() else {
-        let mut response = crate::server::error(
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "database maintenance in progress",
-        );
+        let status = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+        let message = "database maintenance in progress";
+        let mut response = if path == "/api/v1/site/sync" {
+            crate::admin::coded_error(status, "maintenance_busy", message)
+        } else {
+            crate::server::error(status, message)
+        };
         response
             .headers_mut()
             .insert(axum::http::header::RETRY_AFTER, "5".parse().unwrap());

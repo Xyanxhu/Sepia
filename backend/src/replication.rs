@@ -12,8 +12,8 @@
 //!
 //! The two sites keep their own master keys. The primary decrypts secrets for
 //! the snapshot and the replica re-encrypts them under its own key, so pairing
-//! needs no key adoption and no restart; the snapshot travels only inside the
-//! channel authenticated by the pairing token.
+//! needs no key adoption and no restart. Use HTTPS and a pairing token;
+//! only direct loopback connections may use HTTP for local testing.
 
 use std::{collections::BTreeMap, sync::LazyLock, time::Duration};
 
@@ -221,6 +221,8 @@ impl SiteRole {
 /// code the console translates; the technical detail only reaches the log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncFailure {
+    MaintenanceBusy,
+    InvalidPrimaryUrl,
     TokenRejected,
     NotAPrimary,
     Unreachable,
@@ -233,6 +235,8 @@ pub enum SyncFailure {
 impl SyncFailure {
     pub fn code(&self) -> String {
         match self {
+            Self::MaintenanceBusy => "maintenance_busy".into(),
+            Self::InvalidPrimaryUrl => "invalid_primary_url".into(),
             Self::TokenRejected => "token_rejected".into(),
             Self::NotAPrimary => "not_a_primary".into(),
             Self::Unreachable => "unreachable".into(),
@@ -498,6 +502,7 @@ impl Store {
         token: &str,
         keys: &KeyStore,
     ) -> Result<(), String> {
+        let primary_url = normalize_primary_url(primary_url)?;
         let (nonce, ciphertext) = keys.encrypt(token)?;
         let now = Utc::now().to_rfc3339();
         let mut transaction = self
@@ -1168,7 +1173,27 @@ impl Store {
                     upsert_snapshot_table(&mut transaction, &self.pool, spec, source, keys).await?;
                 stats.tables += 1;
             }
+            // An absent mirrored setting means the primary uses its default.
+            // Even a snapshot from a different version cannot replace local keys.
+            let current: Vec<String> = sqlx::query_scalar("SELECT key FROM workspace_settings")
+                .fetch_all(&mut transaction)
+                .await
+                .map_err(|error| format!("cannot read workspace setting keys: {error}"))?;
+            for key in current {
+                if !LOCAL_SETTINGS.contains(&key.as_str()) && !snapshot.settings.contains_key(&key)
+                {
+                    sqlx::query("DELETE FROM workspace_settings WHERE key = ?")
+                        .bind(&key)
+                        .execute(&mut transaction)
+                        .await
+                        .map_err(|error| format!("cannot remove workspace setting: {error}"))?;
+                    stats.settings += 1;
+                }
+            }
             for (key, value) in &snapshot.settings {
+                if LOCAL_SETTINGS.contains(&key.as_str()) {
+                    continue;
+                }
                 sqlx::query(
                     "INSERT INTO workspace_settings (key, value) VALUES (?, ?) \
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1690,8 +1715,7 @@ pub fn replica_readonly_response() -> axum::response::Response {
         .into_response()
 }
 
-/// Normalizes and validates a primary address: `http`/`https`, a host, no
-/// embedded credentials, no query or fragment.
+/// Pairing tokens and decrypted secrets require HTTPS outside loopback.
 pub fn normalize_primary_url(raw: &str) -> Result<String, String> {
     let raw = raw.trim();
     if raw.is_empty() || raw.len() > MAX_URL_LENGTH {
@@ -1699,8 +1723,14 @@ pub fn normalize_primary_url(raw: &str) -> Result<String, String> {
     }
     let mut url =
         url::Url::parse(raw).map_err(|_| "primary address is not a valid URL".to_string())?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err("primary address must use http or https".into());
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain("localhost")) => true,
+        _ => false,
+    };
+    if !(url.scheme() == "https" || url.scheme() == "http" && loopback) {
+        return Err("primary address must use HTTPS outside loopback".into());
     }
     if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
         return Err("primary address must name a host without credentials".into());
@@ -1719,11 +1749,6 @@ pub fn validate_pairing_name(name: &str) -> Result<String, String> {
     }
     Ok(name.to_string())
 }
-
-/// The replica's own outbound client: redirects are refused so the pairing
-/// token can never follow a redirect to another host.
-static PRIMARY_CLIENT: LazyLock<reqwest::Client> =
-    LazyLock::new(|| crate::relay::protected_http_client(10).unwrap_or_default());
 
 /// Headers a replica sends on every request to its primary: the build it
 /// runs and the configuration version it last applied. The primary stores
@@ -1744,16 +1769,6 @@ fn replica_headers(
         )
 }
 
-fn authorized(url: &str, token: &str, link: Option<&ReplicaLink>) -> reqwest::RequestBuilder {
-    let request = PRIMARY_CLIENT
-        .get(url)
-        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
-    match link {
-        Some(link) => replica_headers(request, link),
-        None => request,
-    }
-}
-
 /// What a replica announced in its request headers, if anything: a build
 /// name of at most [`MAX_VERSION_LENGTH`] characters and an applied
 /// configuration version. Both come from a paired replica.
@@ -1767,6 +1782,53 @@ fn replica_announcement(headers: &axum::http::HeaderMap) -> (Option<String>, Opt
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<i64>().ok());
     (version, sync_version)
+}
+
+/// Never fall back to a default client: it could follow a redirect. HTTP
+/// must stay on this machine even with a proxy or a custom hosts file.
+static PRIMARY_CLIENT: LazyLock<Result<reqwest::Client, String>> =
+    LazyLock::new(|| crate::relay::protected_http_client(10));
+static LOOPBACK_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    reqwest::Client::builder()
+        .no_proxy()
+        .resolve_to_addrs(
+            "localhost",
+            &[
+                (Ipv4Addr::LOCALHOST, 0).into(),
+                (Ipv6Addr::LOCALHOST, 0).into(),
+            ],
+        )
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .user_agent(concat!("Sepia/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|error| error.to_string())
+});
+
+fn authorized(
+    method: reqwest::Method,
+    primary_url: &str,
+    resource: &str,
+    token: &str,
+    link: Option<&ReplicaLink>,
+) -> Result<reqwest::RequestBuilder, SyncFailure> {
+    let origin = normalize_primary_url(primary_url).map_err(|_| SyncFailure::InvalidPrimaryUrl)?;
+    let client = if origin.starts_with("http://") {
+        &LOOPBACK_CLIENT
+    } else {
+        &PRIMARY_CLIENT
+    };
+    let request = client
+        .as_ref()
+        .map_err(|_| SyncFailure::Unreachable)?
+        .request(method, format!("{origin}/api/v1/replica/{resource}"))
+        .bearer_auth(token);
+    Ok(match link {
+        Some(link) => replica_headers(request, link),
+        None => request,
+    })
 }
 
 /// Reads a primary response incrementally and refuses bodies above the
@@ -1815,15 +1877,11 @@ async fn fetch_manifest(
     token: &str,
     link: Option<&ReplicaLink>,
 ) -> Result<Manifest, SyncFailure> {
-    let response = authorized(
-        &format!("{primary_url}/api/v1/replica/manifest"),
-        token,
-        link,
-    )
-    .timeout(MANIFEST_TIMEOUT)
-    .send()
-    .await
-    .map_err(|error| SyncFailure::from_transport(&error))?;
+    let response = authorized(reqwest::Method::GET, primary_url, "manifest", token, link)?
+        .timeout(MANIFEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|error| SyncFailure::from_transport(&error))?;
     let status = response.status().as_u16();
     if status != 200 {
         return Err(SyncFailure::from_status(status));
@@ -1837,15 +1895,11 @@ async fn fetch_snapshot(
     token: &str,
     link: Option<&ReplicaLink>,
 ) -> Result<ConfigSnapshot, SyncFailure> {
-    let response = authorized(
-        &format!("{primary_url}/api/v1/replica/snapshot"),
-        token,
-        link,
-    )
-    .timeout(SNAPSHOT_TIMEOUT)
-    .send()
-    .await
-    .map_err(|error| SyncFailure::from_transport(&error))?;
+    let response = authorized(reqwest::Method::GET, primary_url, "snapshot", token, link)?
+        .timeout(SNAPSHOT_TIMEOUT)
+        .send()
+        .await
+        .map_err(|error| SyncFailure::from_transport(&error))?;
     let status = response.status().as_u16();
     if status != 200 {
         return Err(SyncFailure::from_status(status));
@@ -1899,16 +1953,21 @@ pub async fn sync_once(
     // One cycle at a time: a manual sync started while the periodic loop is
     // mid-cycle waits for it, never runs beside it.
     let _turn = crate::site_sync::sync_turn().await;
+    // Check admission before reading the link: even the keystore can change
+    // under us during restore. Only the periodic loop can silently defer.
+    let Some(_activity) = state.maintenance().try_activity() else {
+        return if force {
+            Err(SyncFailure::MaintenanceBusy)
+        } else {
+            Ok(None)
+        };
+    };
     let Some((link, token)) = state
         .store
         .replica_link(&state.keys)
         .await
         .map_err(|_| SyncFailure::Apply)?
     else {
-        return Ok(None);
-    };
-    // Never replace configuration while a restore or database switch drains.
-    let Some(_activity) = state.maintenance().try_activity() else {
         return Ok(None);
     };
     // The requests this replica served since its last cycle go to the primary
@@ -2353,12 +2412,13 @@ async fn send_backfill(
     token: &str,
     batch: &BackfillBatch,
 ) -> Result<u64, SyncFailure> {
-    let response = replica_headers(
-        PRIMARY_CLIENT
-            .post(format!("{}/api/v1/replica/requests", link.primary_url))
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}")),
-        link,
-    )
+    let response = authorized(
+        reqwest::Method::POST,
+        &link.primary_url,
+        "requests",
+        token,
+        Some(link),
+    )?
     .timeout(SNAPSHOT_TIMEOUT)
     .json(batch)
     .send()
@@ -2385,6 +2445,9 @@ pub async fn backfill_requests(
     link: &ReplicaLink,
     token: &str,
 ) -> Result<u64, SyncFailure> {
+    // A saved link may predate the HTTPS requirement. Stop before preparing
+    // a batch (which can mark requests held), but keep the link manageable.
+    normalize_primary_url(&link.primary_url).map_err(|_| SyncFailure::InvalidPrimaryUrl)?;
     let store = &state.store;
     let mut uploaded = 0u64;
     let mut batches_left = BACKFILL_BATCHES_PER_CYCLE;
@@ -2475,6 +2538,21 @@ async fn replica_access(
     headers: &axum::http::HeaderMap,
     peer: std::net::SocketAddr,
 ) -> Result<i64, ReplicaRefusal> {
+    // The gateway does not terminate TLS. A proxy, even a local one, must
+    // overwrite the scheme header. Never infer HTTPS from Host or Origin.
+    let mut proto = headers.get_all("x-forwarded-proto").iter();
+    let secure = if state.trusted_proxy {
+        proto.next().is_some_and(|value| value == "https") && proto.next().is_none()
+    } else {
+        peer.ip().is_loopback() && proto.next().is_none()
+    };
+    if !secure {
+        return Err(replica_refusal(
+            403,
+            "https_required",
+            "replication requires HTTPS outside direct loopback",
+        ));
+    }
     if state.store.site_role().await != SiteRole::Primary {
         return Err(replica_refusal(
             409,
@@ -2565,7 +2643,11 @@ pub async fn replica_snapshot_handler(
         return (status, axum::Json(body)).into_response();
     }
     match state.store.config_snapshot(&state.keys).await {
-        Ok(snapshot) => axum::Json(snapshot).into_response(),
+        Ok(snapshot) => (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            axum::Json(snapshot),
+        )
+            .into_response(),
         Err(error) => {
             eprintln!("replica snapshot could not be built: {error}");
             crate::admin::site_internal_error("the configuration snapshot could not be built")
@@ -2714,6 +2796,22 @@ mod tests {
     }
 
     #[test]
+    fn primary_url_requires_https_outside_loopback() {
+        for address in [
+            "http://primary.example.com",
+            "http://192.0.2.1:5000",
+            "http://[2001:db8::1]",
+            "http://localhost.example.com",
+            "http://127.0.0.1.example.com",
+        ] {
+            assert!(normalize_primary_url(address).is_err(), "{address}");
+        }
+        for address in ["http://[::1]:5000", "http://localhost:5000"] {
+            assert_eq!(normalize_primary_url(address).unwrap(), address);
+        }
+    }
+
+    #[test]
     fn primary_url_requires_a_bare_http_origin() {
         assert_eq!(
             normalize_primary_url("https://sepia.example.com/").unwrap(),
@@ -2728,6 +2826,81 @@ mod tests {
         assert!(normalize_primary_url("https://sepia.example.com?token=1").is_err());
         assert!(normalize_primary_url("sepia.example.com").is_err());
         assert!(normalize_primary_url("").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_restored_http_link_is_visible_but_stops_before_backfill() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = crate::job_test::state(directory.path()).await;
+        let store = &state.store;
+        store
+            .link_replica(
+                "https://primary.example.com",
+                None,
+                1,
+                "fixture",
+                &state.keys,
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE site_replication SET primary_url = 'http://primary.example.com'")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let (link, token) = store.replica_link(&state.keys).await.unwrap().unwrap();
+        // No pending requests: even an empty backfill must stop the cycle
+        // before it advances to the manifest or attempts a connection.
+        assert_eq!(
+            backfill_requests(&state, &link, &token)
+                .await
+                .unwrap_err()
+                .code(),
+            "invalid_primary_url"
+        );
+        assert_eq!(store.site_role().await, SiteRole::Replica);
+        store.promote_to_primary().await.unwrap();
+        assert!(store.replica_link(&state.keys).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn replica_access_requires_direct_loopback_or_trusted_https_and_a_token() {
+        use axum::http::{HeaderMap, StatusCode};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = crate::job_test::state(directory.path()).await;
+        let local = "127.0.0.1:5000".parse().unwrap();
+        let remote = "192.0.2.1:5000".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            replica_access(&state, &headers, local).await.unwrap_err().0,
+            StatusCode::UNAUTHORIZED
+        );
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        assert_eq!(
+            replica_access(&state, &headers, remote)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        state.trusted_proxy = true;
+        assert_eq!(
+            replica_access(&state, &headers, remote)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        headers.append("x-forwarded-proto", "http".parse().unwrap());
+        assert_eq!(
+            replica_access(&state, &headers, local).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        headers.insert("x-forwarded-proto", "http".parse().unwrap());
+        assert_eq!(
+            replica_access(&state, &headers, local).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[test]

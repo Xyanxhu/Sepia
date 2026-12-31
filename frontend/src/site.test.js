@@ -35,6 +35,15 @@ test('normalizePrimaryUrl accepts a bare http(s) origin only', () => {
   assert.equal(normalizePrimaryUrl(''), null)
 })
 
+test('the primary requires HTTPS outside loopback', () => {
+  for (const host of ['primary.example.com', '192.0.2.1', '[2001:db8::1]', 'localhost.example.com', '127.0.0.1.example.com']) {
+    assert.equal(normalizePrimaryUrl(`http://${host}:5000`), null)
+  }
+  for (const host of ['[::1]', 'localhost']) {
+    assert.equal(normalizePrimaryUrl(`http://${host}:5000`), `http://${host}:5000`)
+  }
+})
+
 test('pairing tokens and names reject blanks, whitespace and oversized input', () => {
   assert.equal(normalizePairingToken('  sepia_replica_abc  '), 'sepia_replica_abc')
   assert.equal(normalizePairingToken(''), null)
@@ -60,6 +69,8 @@ test('site-local settings mirror the gateway rule and drive the settings lock', 
 test('sync error codes map to translated keys, HTTP statuses included', () => {
   assert.equal(siteErrorKey('token_rejected'), 'replicaErrorTokenRejected')
   assert.equal(siteErrorKey('apply_failed'), 'replicaErrorApplyFailed')
+  assert.equal(siteErrorKey('maintenance_busy'), 'replicaErrorMaintenanceBusy')
+  assert.equal(siteErrorKey('not_paired'), 'replicaErrorNotPaired')
   assert.equal(siteErrorKey('http_status:502'), 'replicaErrorHttpStatus')
   assert.equal(siteHttpStatus('http_status:502'), '502')
   assert.equal(siteHttpStatus('http_status:'), '')

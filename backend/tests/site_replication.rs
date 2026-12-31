@@ -565,6 +565,119 @@ async fn a_revoked_pairing_stops_updates_while_the_replica_keeps_serving() {
     assert!(pairings.is_empty());
 }
 
+async fn database(site: &Gateway) -> sqlx::SqlitePool {
+    sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        site._directory.path().join("site.db").display()
+    ))
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn snapshot_settings_unset_retention_keeps_history_like_explicit_zero() {
+    let (primary, replica, _) = linked_pair("retention").await;
+    let db = database(&replica).await;
+    sqlx::query(
+        "INSERT INTO requests (id, protocol, model, status, created_at) \
+         VALUES ('history', 'openai', 'model', 'success', '2000-01-01T00:00:00+00:00')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    replica
+        .store
+        .set_setting("body_retention_days", &json!(1))
+        .await
+        .unwrap();
+    for days in [None, Some(0), Some(1)] {
+        if let Some(days) = days {
+            primary
+                .store
+                .set_setting("body_retention_days", &json!(days))
+                .await
+                .unwrap();
+        }
+        sepia_gateway::replication::sync_once(&replica.state, true, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let deleted = replica
+            .store
+            .enforce_retention(&replica.state.events)
+            .await
+            .unwrap();
+        assert_eq!(deleted, u64::from(days == Some(1)), "days: {days:?}");
+        assert_eq!(
+            replica
+                .store
+                .settings()
+                .await
+                .unwrap()
+                .get("body_retention_days"),
+            days.map(Value::from).as_ref()
+        );
+    }
+}
+
+#[tokio::test]
+async fn snapshot_settings_remove_deleted_keys_atomically_but_never_mirror_local_ones() {
+    let (primary, replica, _) = linked_pair("settings").await;
+    primary
+        .store
+        .set_setting("mcp_server_enabled", &json!(false))
+        .await
+        .unwrap();
+    replica
+        .store
+        .set_setting("workspace_name", &json!("local"))
+        .await
+        .unwrap();
+    sepia_gateway::replication::sync_once(&replica.state, true, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!replica.store.mcp_server_enabled().await.unwrap());
+    sqlx::query("DELETE FROM workspace_settings WHERE key = 'mcp_server_enabled'")
+        .execute(&database(&primary).await)
+        .await
+        .unwrap();
+    let mut snapshot = primary
+        .store
+        .config_snapshot(&primary.state.keys)
+        .await
+        .unwrap();
+    snapshot
+        .settings
+        .insert("workspace_name".into(), json!("remote"));
+    snapshot.settings.insert("log_bodies".into(), json!(true));
+    let db = database(&replica).await;
+    sqlx::query(
+        "CREATE TRIGGER reject_log BEFORE INSERT ON workspace_settings WHEN NEW.key = 'log_bodies' \
+         BEGIN SELECT RAISE(ABORT, 'injected'); END",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let apply = || {
+        replica
+            .store
+            .apply_config_snapshot(&snapshot, &replica.state.keys)
+    };
+    assert!(apply().await.is_err());
+    assert!(!replica.store.mcp_server_enabled().await.unwrap());
+    sqlx::query("DROP TRIGGER reject_log")
+        .execute(&db)
+        .await
+        .unwrap();
+    apply().await.unwrap();
+    assert!(replica.store.mcp_server_enabled().await.unwrap());
+    let settings = replica.store.settings().await.unwrap();
+    assert!(!settings.contains_key("mcp_server_enabled"));
+    assert_eq!(settings["workspace_name"], "local");
+    assert_eq!(settings["log_bodies"], true);
+}
+
 #[tokio::test]
 async fn sync_removes_what_the_primary_deleted_and_keeps_the_replicas_history() {
     let upstream = chat_upstream().await;
@@ -1390,6 +1503,99 @@ async fn a_request_with_more_attempts_than_one_batch_is_cut_down_and_uploaded() 
         .unwrap();
     assert_eq!(link.backfill_count, 3);
     assert_eq!(backfill(&replica.state, &link, &token).await, 0);
+}
+
+async fn assert_sync_blocked(replica: &Gateway, method: reqwest::Method) {
+    let response = reqwest::Client::new()
+        .request(method, replica.url("/api/v1/site/sync"))
+        .header("cookie", &replica.cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    assert_eq!(response.headers()["retry-after"], "5");
+    let body = response.json::<Value>().await.unwrap();
+    assert_eq!(body["error"]["message"], "database maintenance in progress");
+    assert_eq!(body["error"]["code"], "maintenance_busy", "{body}");
+}
+
+#[tokio::test]
+async fn manual_sync_during_maintenance_is_rejected_without_starting_a_job() {
+    let replica = gateway("replica", Some("replica"), [45; 32]).await;
+    let freeze = replica
+        .state
+        .maintenance()
+        .enter(Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_sync_blocked(&replica, reqwest::Method::POST).await;
+    assert!(replica.state.site_sync_jobs.get().is_none());
+    // Other routes keep their existing error envelope.
+    let (status, body) = replica
+        .request(reqwest::Method::GET, "/api/v1/site", Value::Null)
+        .await;
+    assert_eq!(status, 503);
+    assert_eq!(
+        body,
+        json!({"error":{"message":"database maintenance in progress"}})
+    );
+    drop(freeze);
+    let response = reqwest::Client::new()
+        .post(replica.url("/api/v1/site/sync"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+}
+
+#[tokio::test]
+async fn manual_sync_queued_before_maintenance_reports_busy_and_can_retry() {
+    let (primary, replica, _) = linked_pair("busy").await;
+    let before = replica.get("/api/v1/site").await;
+    primary.store.bump_config_version().await.unwrap();
+    // A POST during a freeze is rejected by the HTTP gate. Admit the job
+    // first, then freeze before the queued worker gets its turn.
+    let turn = sepia_gateway::site_sync::sync_turn().await;
+    assert_eq!(replica.sync_now().await.0, 202);
+    let job = replica.state.site_sync_jobs.get().unwrap();
+    let freeze = replica
+        .state
+        .maintenance()
+        .enter(Duration::from_secs(3))
+        .await
+        .unwrap();
+    drop(turn);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while job.is_running() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_sync_blocked(&replica, reqwest::Method::GET).await;
+    drop(freeze);
+    let skipped = replica.follow_sync().await;
+    assert_eq!(skipped["phase"], "failed");
+    assert_eq!(skipped["error"], "maintenance_busy");
+    assert_ne!(skipped["result"]["ok"], true);
+    assert_eq!(replica.get("/api/v1/site").await["link"], before["link"]);
+    assert_eq!(replica.sync_now().await.0, 202);
+    let retry = replica.follow_sync().await;
+    assert_eq!(retry["phase"], "done");
+    assert_eq!(
+        retry["result"]["link"]["last_sync_version"],
+        primary.store.config_version().await.unwrap()
+    );
+}
+
+#[tokio::test]
+async fn manual_sync_without_a_pairing_cannot_report_success() {
+    let replica = gateway("unpaired", Some("replica"), [44; 32]).await;
+    assert_eq!(replica.sync_now().await.0, 202);
+    let job = replica.follow_sync().await;
+    assert_eq!(job["phase"], "failed");
+    assert_eq!(job["error"], "not_paired");
+    assert_ne!(job["result"]["ok"], true);
 }
 
 #[tokio::test]

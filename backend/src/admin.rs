@@ -719,6 +719,15 @@ async fn site_value(state: &AppState, session: &AdminSession) -> Result<Value, S
                 now
             )),
         );
+        // A saved HTTP link can be blocked even before its first sync attempt.
+        if link.last_sync_error.is_none()
+            && crate::replication::normalize_primary_url(&link.primary_url).is_err()
+        {
+            object.insert(
+                "last_sync_error".into(),
+                json!(crate::replication::SyncFailure::InvalidPrimaryUrl.code()),
+            );
+        }
     }
     // Each replica's state as this primary last saw it. Every role gets the
     // counts; only administrators see which replicas they belong to.
@@ -806,7 +815,7 @@ async fn site_pair(
         Err(crate::replication::PairError::InvalidUrl) => coded_error(
             StatusCode::BAD_REQUEST,
             "invalid_primary_url",
-            "primary address must be an http(s) origin without credentials, query or fragment",
+            "use an HTTPS primary origin without credentials, query or fragment (HTTP only on loopback)",
         ),
         Err(crate::replication::PairError::InvalidToken) => coded_error(
             StatusCode::BAD_REQUEST,
@@ -863,7 +872,17 @@ async fn site_sync(
         async move {
             let outcome = crate::replication::sync_once(&task_state, true, Some(&task_job)).await;
             let ok = match &outcome {
-                Ok(_) => true,
+                Ok(Some(_)) => true,
+                // A skipped job has no new site value. In particular, never
+                // read or record a failure in a database being replaced.
+                Ok(None) => {
+                    task_job.end("failed", None, Some("not_paired".into()));
+                    return;
+                }
+                Err(failure @ crate::replication::SyncFailure::MaintenanceBusy) => {
+                    task_job.end("failed", None, Some(failure.code()));
+                    return;
+                }
                 Err(failure) => {
                     crate::replication::record_failure(&task_state, *failure).await;
                     false

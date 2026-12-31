@@ -71,6 +71,8 @@ export function SiteSection({ isAdmin }: { isAdmin: boolean }) {
   // as the gateway wrote it.
   const describe = (cause: unknown) => {
     if (cause instanceof ApiError) {
+      // A blocked status poll tells us nothing about the job's outcome.
+      if (cause.status === 503 && cause.code === 'maintenance_busy') return t('siteSyncMaintenance')
       const key = siteErrorKey(cause.code)
       if (key) return t(key, { status: siteHttpStatus(cause.code ?? '') })
     }

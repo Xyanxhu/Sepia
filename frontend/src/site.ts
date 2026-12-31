@@ -126,6 +126,8 @@ const syncErrorKeys: Record<string, TranslationKey> = {
   timed_out: 'replicaErrorTimedOut',
   invalid_response: 'replicaErrorInvalidResponse',
   apply_failed: 'replicaErrorApplyFailed',
+  maintenance_busy: 'replicaErrorMaintenanceBusy',
+  not_paired: 'replicaErrorNotPaired',
   invalid_primary_url: 'replicaErrorInvalidUrl',
   invalid_pairing_token: 'replicaErrorInvalidToken',
 }
@@ -143,7 +145,7 @@ export function siteErrorKey(code: string | null | undefined): TranslationKey | 
   return status ? 'replicaErrorHttpStatus' : null
 }
 
-/** The primary address the gateway accepts: an http(s) origin, nothing else. */
+/** Match the gateway's HTTPS requirement, with HTTP only on loopback. */
 export function normalizePrimaryUrl(raw: string): string | null {
   const trimmed = raw.trim()
   if (!trimmed || trimmed.length > 2048) return null
@@ -153,7 +155,8 @@ export function normalizePrimaryUrl(raw: string): string | null {
   } catch {
     return null
   }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+  const loopback = url.hostname === 'localhost' || url.hostname === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(url.hostname)
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) return null
   if (!url.host || url.username || url.password || url.search || url.hash) return null
   return url.origin
 }
